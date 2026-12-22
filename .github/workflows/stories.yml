@@ -1,0 +1,27 @@
+name: Instagram stories
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: Only check the Instagram connection
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: stories
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install pillow
+      - env:
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+        run: |
+          git config user.name "story-bot"
+          git config user.email "story-bot@users.noreply.github.com"
+          python post_stories.py ${{ inputs.check_only && '--check' || '' }}
