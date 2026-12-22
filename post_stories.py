@@ -1,29 +1,32 @@
-"""Publishes scheduled Instagram stories listed in schedule.csv."""
-import csv, json, os, subprocess, sys, time
+"""Posts the next pictures from the stories folder to Instagram and Facebook."""
+import hashlib, json, os, random, subprocess, sys, time
 import urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-API = "https://graph.instagram.com/v25.0"
+API = "https://graph.facebook.com/v25.0"
 TZ = ZoneInfo("Asia/Jerusalem")
-MAX_LATE = timedelta(hours=6)  # older than this is skipped, not posted late
+MAX_LATE = timedelta(minutes=120)
 STATE = Path("posted.json")
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
 
-def api(method, path, **params):
+def api(method, path, token=None, **params):
     data = urllib.parse.urlencode(params)
-    url = f"{API}/{path}"
-    if method == "GET":
-        url += "?" + data
+    url = f"{API}/{path}" + ("?" + data if method == "GET" else "")
     req = urllib.request.Request(
         url, method=method, data=data.encode() if method == "POST" else None,
-        headers={"Authorization": "Bearer " + os.environ["IG_TOKEN"].strip()})
+        headers={"Authorization": "Bearer " + (token or os.environ["IG_TOKEN"]).strip()})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Instagram error {e.code}: {e.read().decode()[:500]}")
+        try:
+            why = json.loads(e.read())["error"]["message"]
+        except Exception:
+            why = "no details"
+        raise RuntimeError(f"Meta error {e.code}: {why}")
 
 
 def git(*args):
@@ -39,99 +42,123 @@ def save(state, message, *files):
     git("push")
 
 
-def parse_when(date, clock):
-    for fmt in ("%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M"):
-        try:
-            return datetime.strptime(f"{date} {clock}", fmt).replace(tzinfo=TZ)
-        except ValueError:
-            pass
-    raise ValueError(f"bad date or time: {date} {clock}")
+def due_slot(times, done, now):
+    """The latest time today that has passed, unless handled or too old."""
+    slots = [datetime.strptime(f"{now:%Y-%m-%d} {t}", "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+             for t in times]
+    passed = [s for s in slots if s <= now]
+    if not passed:
+        return None
+    slot = max(passed)
+    key = f"{slot:%Y-%m-%d %H:%M}"
+    return key if now - slot <= MAX_LATE and key not in done else None
 
 
-def due_rows(state, now):
-    due, errors = [], []
-    with open("schedule.csv", encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
-            name = (row.get("image") or "").strip()
-            if not name:
-                continue
-            try:
-                when = parse_when((row.get("date") or "").strip(),
-                                  (row.get("time") or "").strip())
-            except ValueError as e:
-                errors.append(f"{name}: {e}")
-                continue
-            key = f"{name} | {when:%Y-%m-%d %H:%M}"
-            if key not in state and when <= now:
-                due.append((when, key, name))
-    return sorted(due), errors
+def next_pictures(used, count):
+    """New pictures first, then the ones that were shown longest ago."""
+    files = [p for p in Path("stories").iterdir()
+             if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")]
+    return sorted(files, key=lambda p: (used.get(p.name, ""), p.name))[:count]
 
 
-def prepare(name, key):
-    """Fit the picture on a 1080x1920 JPEG, the only format Instagram takes."""
-    from PIL import Image, ImageOps
-    src = Path("stories") / name
-    if Path(name).name != name or not src.is_file():
-        raise FileNotFoundError(f"{name} is not in the stories folder")
-    img = ImageOps.exif_transpose(Image.open(src)).convert("RGBA")
+def prepare(src, text, phone):
+    from bidi.algorithm import get_display
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+    tag = hashlib.sha256(src.read_bytes() + (text + phone).encode()).hexdigest()[:20]
+    out = Path("ready") / f"{tag}.jpg"
+    if out.exists():
+        return out
+    img = ImageOps.exif_transpose(Image.open(src)).convert("RGB")
+    page = ImageOps.fit(img, (1080, 1920)).filter(ImageFilter.GaussianBlur(40))
+    page = Image.blend(page, Image.new("RGB", page.size, "black"), 0.35)
     img = ImageOps.contain(img, (1080, 1920))
-    page = Image.new("RGB", (1080, 1920), "black")
-    page.paste(img, ((1080 - img.width) // 2, (1920 - img.height) // 2), img)
-    out = Path("ready") / ("".join(c for c in key if c.isdigit())[-12:]
-                           + f"-{abs(hash(key)) % 10**8}.jpg")
+    page.paste(img, ((1080 - img.width) // 2, (1920 - img.height) // 2))
+    if phone:
+        # Kept above the bottom 250 px, which the app covers with its reply box.
+        shade = Image.new("L", page.size, 0)
+        ImageDraw.Draw(shade).rounded_rectangle((110, 1400, 970, 1620), 40, fill=185)
+        page.paste(Image.new("RGB", page.size, "black"), mask=shade)
+        draw = ImageDraw.Draw(page)
+        # Basic layout, so the Hebrew is put in order once, by get_display.
+        def font(size):
+            return ImageFont.truetype(FONT, size, layout_engine=ImageFont.Layout.BASIC)
+        draw.text((540, 1465), get_display(text), "white", font(44), "mm")
+        draw.text((540, 1555), phone, "white", font(76), "mm")
     out.parent.mkdir(exist_ok=True)
-    page.save(out, "JPEG", quality=92)
+    page.save(out, "JPEG", quality=90)
     return out
 
 
-def publish(user, url):
+def accounts():
+    pages = api("GET", "me/accounts",
+                fields="id,name,access_token,instagram_business_account{id,username}")["data"]
+    if len(pages) != 1:
+        raise RuntimeError(f"Expected one Facebook Page, found {len(pages)}")
+    return pages[0]
+
+
+def to_instagram(page, url):
+    user = page["instagram_business_account"]["id"]
     box = api("POST", f"{user}/media", media_type="STORIES", image_url=url)["id"]
     for _ in range(30):
         status = api("GET", box, fields="status_code")["status_code"]
         if status == "FINISHED":
             return api("POST", f"{user}/media_publish", creation_id=box)["id"]
         if status in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Instagram could not process the picture: {status}")
+            raise RuntimeError(f"Picture not processed: {status}")
         time.sleep(5)
     raise RuntimeError("Instagram took too long")
 
 
+def to_facebook(page, url):
+    token = page["access_token"]
+    photo = api("POST", f"{page['id']}/photos", token, url=url, published="false")["id"]
+    return api("POST", f"{page['id']}/photo_stories", token, photo_id=photo).get("post_id", "ok")
+
+
 def main():
+    settings = json.loads(Path("settings.json").read_text("utf-8"))
     if "--check" in sys.argv:
-        me = api("GET", "me", fields="user_id,username,account_type")
-        print(f"Connected to @{me['username']}, account type: {me.get('account_type')}")
-        return 0
+        page = accounts()
+        ig = page.get("instagram_business_account", {})
+        print(f"Facebook Page: {page['name']} | Instagram: {ig.get('username', 'NOT CONNECTED')}")
+        return 0 if ig else 1
     state = json.loads(STATE.read_text("utf-8")) if STATE.exists() else {}
+    done, used = state.setdefault("done", {}), state.setdefault("used", {})
     now = datetime.now(TZ)
-    due, errors = due_rows(state, now)
-    user = None
-    for when, key, name in due:
-        if now - when > MAX_LATE:
-            state[key] = "skipped: too late"
-            save(state, "Skip a late story")
-            errors.append(f"{key}: skipped, more than 6 hours late")
-            continue
-        claimed = False
-        try:
-            user = user or api("GET", "me", fields="user_id")["user_id"]
-            picture = prepare(name, key)
-            # Recorded before publishing, so a crash can never post it twice.
-            state[key] = "started"
-            claimed = True
-            save(state, "Prepare a story", str(picture))
-            url = (f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}"
-                   f"/{git('rev-parse', 'HEAD')}/{picture.as_posix()}")
-            state[key] = "posted " + publish(user, url)
-            save(state, "Story posted")
-            print("Posted:", key)
-        except Exception as e:
-            errors.append(f"{key}: {e}")
-            if claimed and state[key] == "started":
-                state[key] = "failed"
-                save(state, "Story failed")
-    for e in errors:
-        print("PROBLEM:", e)
-    return 1 if errors else 0
+    slot = f"{now:%Y-%m-%d %H:%M} manual" if "--now" in sys.argv else \
+        due_slot(settings["times"], done, now)
+    count = 1 if "--now" in sys.argv else random.randint(*settings["stories_each_time"])
+    pictures = next_pictures(used, count)
+    if not slot or not pictures:
+        print("Nothing to post")
+        return 0
+    page = accounts()
+    ready = [prepare(p, settings["text"], settings["phone"]) for p in pictures]
+    # Recorded before posting, so a crash can never post the same slot twice.
+    done[slot] = {p.name: {} for p in pictures}
+    for i, p in enumerate(pictures):
+        used[p.name] = (now + timedelta(seconds=i)).isoformat(timespec="seconds")
+    for old in sorted(done)[:-60]:
+        del done[old]
+    save(state, "Prepare stories", *map(str, ready))
+    base = (f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}"
+            f"/{git('rev-parse', 'HEAD')}/")
+    failed = False
+    for picture, file in zip(pictures, ready):
+        for name, send in (("instagram", to_instagram), ("facebook", to_facebook)):
+            if not settings[name]:
+                continue
+            try:
+                send(page, base + file.as_posix())
+                done[slot][picture.name][name] = "posted"
+            except Exception as e:
+                failed = True
+                done[slot][picture.name][name] = "failed"
+                print(f"PROBLEM {name}, {picture.name}: {e}")
+    print(slot, done[slot])
+    save(state, "Stories result")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
